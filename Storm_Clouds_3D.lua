@@ -1,0 +1,1804 @@
+-- ===========================================================================
+--  3D HUB shared core (identical in every 3D Hub tool)
+--  maths, periodic noise textures, moods, scene settings, camera, sky model,
+--  depth encoding, pixel packing and the optional 1997 retro finish.
+-- ===========================================================================
+local floor, ceil, sin, cos, sqrt, exp, log, abs, max, min, atan =
+  math.floor, math.ceil, math.sin, math.cos, math.sqrt, math.exp, math.log,
+  math.abs, math.max, math.min, math.atan
+local PI  = math.pi
+local TAU = 6.283185307179586
+local spack, sunpack, sunp = string.pack, table.unpack, string.unpack
+local HUB_VERSION = "1.0"
+
+local function newRng(seed)
+  local s = (seed * 0x2545F4914F6CDD1D + 0x1234567)
+  return function()
+    s = s + 0x9E3779B97F4A7C15
+    local z = s
+    z = (z ~ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ~ (z >> 27)) * 0x94D049BB133111EB
+    z = z ~ (z >> 31)
+    return (z >> 11) * (1.0 / 9007199254740992.0)
+  end
+end
+local function clamp(x, a, b) if x < a then return a elseif x > b then return b end return x end
+local function smoothstep(a, b, x)
+  local t = (x - a) / (b - a)
+  if t < 0 then t = 0 elseif t > 1 then t = 1 end
+  return t * t * (3 - 2 * t)
+end
+local function lerp(a, b, t) return a + (b - a) * t end
+local function hash2(i, j, s)
+  local h = (i * 374761393 + j * 668265263 + s * 1442695041) & 0xFFFFFFFF
+  h = ((h ~ (h >> 13)) * 1274126177) & 0xFFFFFFFF
+  h = h ~ (h >> 16)
+  return (h & 0xFFFFFF) / 16777216.0
+end
+local function hash3(i, j, k, s)
+  return hash2(i + k * 92821, j - k * 68917, s)
+end
+
+-- ---------------------------------------------------------------------------
+--  Tileable fractal noise textures.  Every texture is periodic over its size,
+--  so moving through it by a whole number of texture widths per loop is
+--  seamless.  Values are normalised to 0..1.
+-- ---------------------------------------------------------------------------
+-- one octave of periodic gradient noise on a lattice of LX x LY cells,
+-- sampled into an NX x NY grid (added into `acc` with weight w)
+local function addOctave(acc, NX, NY, LX, LY, rng, w, ridged)
+  local gx, gy = {}, {}
+  for j = 0, LY - 1 do
+    for i = 0, LX - 1 do
+      local a = rng() * TAU
+      gx[j * LX + i] = cos(a); gy[j * LX + i] = sin(a)
+    end
+  end
+  local sx, sy = LX / NX, LY / NY
+  -- per-column lattice data
+  local cI0, cI1, cFx, cU = {}, {}, {}, {}
+  for x = 0, NX - 1 do
+    local fx = x * sx
+    local i0 = floor(fx)
+    local t = fx - i0
+    cI0[x] = i0 % LX; cI1[x] = (i0 + 1) % LX; cFx[x] = t
+    cU[x] = t * t * t * (t * (t * 6 - 15) + 10)
+  end
+  for y = 0, NY - 1 do
+    local fy = y * sy
+    local j0 = floor(fy)
+    local ty = fy - j0
+    local v = ty * ty * ty * (ty * (ty * 6 - 15) + 10)
+    local r0 = (j0 % LY) * LX
+    local r1 = ((j0 + 1) % LY) * LX
+    local base = y * NX
+    for x = 0, NX - 1 do
+      local tx = cFx[x]
+      local i0, i1 = cI0[x], cI1[x]
+      local a, b = r0 + i0, r0 + i1
+      local c, d = r1 + i0, r1 + i1
+      local n00 = gx[a] * tx + gy[a] * ty
+      local n10 = gx[b] * (tx - 1) + gy[b] * ty
+      local n01 = gx[c] * tx + gy[c] * (ty - 1)
+      local n11 = gx[d] * (tx - 1) + gy[d] * (ty - 1)
+      local u = cU[x]
+      local nx0 = n00 + (n10 - n00) * u
+      local nx1 = n01 + (n11 - n01) * u
+      local n = nx0 + (nx1 - nx0) * v
+      if ridged then n = 0.5 - abs(n) * 1.4 end
+      local k = base + x + 1
+      acc[k] = acc[k] + n * w
+    end
+  end
+end
+
+-- opt: oct (octaves), base (lattice cells at the first octave), gain, ridged, lac (lacunarity 2)
+local function makeFbmTex(NX, NY, seed, opt)
+  opt = opt or {}
+  local oct, base, gain = opt.oct or 5, opt.base or 4, opt.gain or 0.5
+  local rng = newRng(seed * 7919 + 13)
+  local acc = {}
+  for k = 1, NX * NY do acc[k] = 0 end
+  local w, lx, ly = 1, base, max(1, floor(base * NY / NX + 0.5))
+  for _ = 1, oct do
+    if lx > NX or ly > NY then break end
+    addOctave(acc, NX, NY, lx, ly, rng, w, opt.ridged)
+    w = w * gain; lx = lx * 2; ly = ly * 2
+  end
+  local lo, hi = math.huge, -math.huge
+  for k = 1, NX * NY do local v = acc[k]; if v < lo then lo = v end; if v > hi then hi = v end end
+  local s = 1 / max(1e-9, hi - lo)
+  for k = 1, NX * NY do acc[k] = (acc[k] - lo) * s end
+  return acc
+end
+
+-- wrapped bilinear sample, u,v in texels
+local function texSample(T, NX, NY, u, v)
+  local iu, iv = floor(u), floor(v)
+  local fu, fv = u - iu, v - iv
+  local x0 = iu % NX; local x1 = (x0 + 1) % NX
+  local y0 = (iv % NY) * NX; local y1 = ((iv + 1) % NY) * NX
+  local a, b = T[y0 + x0 + 1], T[y0 + x1 + 1]
+  local c, d = T[y1 + x0 + 1], T[y1 + x1 + 1]
+  local ab = a + (b - a) * fu
+  return ab + (c + (d - c) * fu - ab) * fv
+end
+
+-- 1-D periodic smooth noise table (N entries, wraps), values 0..1
+local function makeNoise1D(N, seed, oct)
+  local T = makeFbmTex(N, 4, seed, { oct = oct or 5, base = 4 })
+  local out = {}
+  for i = 1, N do out[i] = T[i] end
+  local lo, hi = math.huge, -math.huge
+  for i = 1, N do lo = min(lo, out[i]); hi = max(hi, out[i]) end
+  for i = 1, N do out[i] = (out[i] - lo) / max(1e-9, hi - lo) end
+  return out
+end
+local function n1Sample(T, N, u)
+  local i = floor(u); local f = u - i
+  local a = T[i % N + 1]; local b = T[(i + 1) % N + 1]
+  return a + (b - a) * f
+end
+
+-- ---------------------------------------------------------------------------
+--  Moods: one shared palette + lighting model so layers from different tools
+--  match.  Colours are 0..1 floats.
+-- ---------------------------------------------------------------------------
+local MOODS = {
+  { id = "stormy", name = "Stormy Gold",
+    sky = { { 0.00, 1.00, 0.72, 0.38 }, { 0.07, 0.90, 0.52, 0.30 }, { 0.18, 0.54, 0.36, 0.34 },
+            { 0.38, 0.26, 0.25, 0.34 }, { 0.70, 0.12, 0.14, 0.24 }, { 1.00, 0.05, 0.07, 0.14 } },
+    ground = { 0.10, 0.09, 0.09 }, sunCol = { 1.00, 0.86, 0.55 }, sunGlow = { 1.00, 0.62, 0.22 },
+    sunSize = 0.030, glowK = 0.55, light = { 1.00, 0.80, 0.52 }, amb = { 0.30, 0.31, 0.38 },
+    haze = { 0.80, 0.60, 0.42 }, hazeDist = 240, cloudLit = { 1.00, 0.80, 0.48 },
+    cloudDark = { 0.17, 0.17, 0.22 }, cloudMid = { 0.42, 0.38, 0.40 }, water = { 0.05, 0.10, 0.12 },
+    glowA = { 1.00, 0.72, 0.30 }, glowB = { 1.00, 0.92, 0.70 }, stars = 0.0, twin = false,
+    sun2Col = { 1.00, 0.70, 0.55 } },
+  { id = "dream", name = "Dreamlike Twin Suns",
+    sky = { { 0.00, 1.00, 0.82, 0.68 }, { 0.07, 0.98, 0.62, 0.66 }, { 0.20, 0.80, 0.46, 0.76 },
+            { 0.42, 0.46, 0.30, 0.70 }, { 0.72, 0.20, 0.15, 0.48 }, { 1.00, 0.07, 0.05, 0.24 } },
+    ground = { 0.10, 0.07, 0.14 }, sunCol = { 1.00, 0.95, 0.80 }, sunGlow = { 1.00, 0.66, 0.66 },
+    sunSize = 0.034, glowK = 0.60, light = { 1.00, 0.86, 0.80 }, amb = { 0.44, 0.36, 0.60 },
+    haze = { 0.92, 0.70, 0.80 }, hazeDist = 220, cloudLit = { 1.00, 0.84, 0.84 },
+    cloudDark = { 0.30, 0.22, 0.42 }, cloudMid = { 0.62, 0.50, 0.70 }, water = { 0.05, 0.08, 0.18 },
+    glowA = { 0.45, 0.95, 1.00 }, glowB = { 1.00, 0.60, 0.95 }, stars = 0.35, twin = true,
+    sun2Col = { 0.62, 0.92, 1.00 } },
+  { id = "dusk", name = "Classic 1997 Dusk",
+    sky = { { 0.00, 1.00, 0.88, 0.68 }, { 0.08, 0.99, 0.72, 0.62 }, { 0.22, 0.86, 0.58, 0.66 },
+            { 0.45, 0.52, 0.48, 0.74 }, { 0.75, 0.27, 0.33, 0.62 }, { 1.00, 0.13, 0.18, 0.44 } },
+    ground = { 0.14, 0.12, 0.14 }, sunCol = { 1.00, 0.93, 0.78 }, sunGlow = { 1.00, 0.70, 0.48 },
+    sunSize = 0.032, glowK = 0.45, light = { 1.00, 0.86, 0.70 }, amb = { 0.42, 0.40, 0.56 },
+    haze = { 0.95, 0.78, 0.72 }, hazeDist = 260, cloudLit = { 1.00, 0.86, 0.72 },
+    cloudDark = { 0.36, 0.30, 0.42 }, cloudMid = { 0.70, 0.56, 0.62 }, water = { 0.06, 0.10, 0.18 },
+    glowA = { 1.00, 0.70, 0.55 }, glowB = { 0.70, 0.85, 1.00 }, stars = 0.15, twin = false,
+    sun2Col = { 1.00, 0.80, 0.70 } },
+  { id = "blue", name = "Bryce Blue Noon",
+    sky = { { 0.00, 0.94, 0.95, 0.96 }, { 0.06, 0.80, 0.87, 0.95 }, { 0.20, 0.52, 0.68, 0.91 },
+            { 0.45, 0.26, 0.45, 0.82 }, { 0.75, 0.12, 0.27, 0.65 }, { 1.00, 0.05, 0.15, 0.48 } },
+    ground = { 0.18, 0.18, 0.17 }, sunCol = { 1.00, 0.99, 0.94 }, sunGlow = { 1.00, 0.95, 0.85 },
+    sunSize = 0.026, glowK = 0.35, light = { 1.00, 0.97, 0.90 }, amb = { 0.40, 0.48, 0.62 },
+    haze = { 0.86, 0.90, 0.95 }, hazeDist = 300, cloudLit = { 1.00, 1.00, 0.98 },
+    cloudDark = { 0.52, 0.58, 0.68 }, cloudMid = { 0.82, 0.85, 0.90 }, water = { 0.03, 0.12, 0.22 },
+    glowA = { 0.55, 0.85, 1.00 }, glowB = { 1.00, 1.00, 1.00 }, stars = 0.0, twin = false,
+    sun2Col = { 1.00, 0.95, 0.90 } },
+  { id = "night", name = "Night Glow",
+    sky = { { 0.00, 0.32, 0.36, 0.54 }, { 0.07, 0.19, 0.23, 0.43 }, { 0.20, 0.09, 0.12, 0.30 },
+            { 0.45, 0.04, 0.06, 0.19 }, { 0.75, 0.02, 0.03, 0.11 }, { 1.00, 0.01, 0.01, 0.06 } },
+    ground = { 0.03, 0.03, 0.05 }, sunCol = { 0.92, 0.95, 1.00 }, sunGlow = { 0.50, 0.62, 0.90 },
+    sunSize = 0.030, glowK = 0.30, light = { 0.70, 0.78, 1.00 }, amb = { 0.10, 0.12, 0.22 },
+    haze = { 0.22, 0.26, 0.40 }, hazeDist = 260, cloudLit = { 0.80, 0.86, 1.00 },
+    cloudDark = { 0.04, 0.05, 0.10 }, cloudMid = { 0.16, 0.18, 0.30 }, water = { 0.01, 0.03, 0.08 },
+    glowA = { 0.40, 0.80, 1.00 }, glowB = { 1.00, 0.80, 0.45 }, stars = 1.0, twin = false,
+    sun2Col = { 0.80, 0.90, 1.00 }, isNight = true },
+}
+local MOOD_BY_ID, MOOD_NAMES = {}, {}
+for i, m in ipairs(MOODS) do MOOD_BY_ID[m.id] = m; MOOD_NAMES[i] = m.name end
+local function moodByName(n)
+  for _, m in ipairs(MOODS) do if m.name == n or m.id == n then return m end end
+  return MOODS[1]
+end
+
+-- ---------------------------------------------------------------------------
+--  Scene settings shared through the sprite's user data:  [3dhub k=v;k=v]
+-- ---------------------------------------------------------------------------
+local SCENE_DEFAULT = { mood = "stormy", hz = 58, sunx = 66, sunel = 9, cam = "still", nf = 128, ms = 50, twin = 0 }
+local function sceneParse(str)
+  local sc = {}
+  for k, v in pairs(SCENE_DEFAULT) do sc[k] = v end
+  sc.found = false
+  if type(str) == "string" then
+    local blk = str:match("%[3dhub ([^%]]*)%]")
+    if blk then
+      sc.found = true
+      for k, v in blk:gmatch("(%w+)=([^;]*)") do
+        if SCENE_DEFAULT[k] ~= nil then
+          if type(SCENE_DEFAULT[k]) == "number" then sc[k] = tonumber(v) or SCENE_DEFAULT[k] else sc[k] = v end
+        end
+      end
+    end
+  end
+  return sc
+end
+local function sceneFormat(sc, old)
+  local blk = string.format("[3dhub mood=%s;hz=%d;sunx=%d;sunel=%d;cam=%s;nf=%d;ms=%d;twin=%d]",
+    sc.mood, floor(sc.hz + 0.5), floor(sc.sunx + 0.5), floor(sc.sunel + 0.5), sc.cam, sc.nf, sc.ms, sc.twin or 0)
+  old = old or ""
+  if old:find("%[3dhub [^%]]*%]") then
+    return (old:gsub("%[3dhub [^%]]*%]", function() return blk end, 1))
+  end
+  if old == "" then return blk end
+  return old .. " " .. blk
+end
+
+-- ---------------------------------------------------------------------------
+--  Camera + sun + sky model for a W x H canvas.
+-- ---------------------------------------------------------------------------
+local CAM_H, PERIOD, DEPTH_K = 3.0, 128.0, 16.0
+-- Depth codes are continuous: c = 255 Z / (Z + 16) in [1, 254.996]; 255 = sky / infinitely far.
+-- The hidden "3D Depth" layer stores floor(c) in red and green and the fraction (1/256 steps) in blue,
+-- so later tools read 16-bit depth (no contour banding in fog or focus over long flat ground).
+local function encDepth(Z)
+  local d = 255 * Z / (Z + DEPTH_K)
+  if d < 1 then d = 1 elseif d > 254.996 then d = 254.996 end
+  return d
+end
+local function decDepth(d)
+  if d >= 255 then return 1e9 end
+  return DEPTH_K * d / (255 - d)
+end
+
+local function makeScene(W, H, sc, nf, seed)
+  local S = { W = W, H = H, nf = nf, seed = seed }
+  S.f = 0.8 * max(W, H)
+  S.cx = W * 0.5
+  S.hz = sc.hz / 100 * H
+  S.camH = CAM_H
+  S.P = PERIOD
+  S.scale = min(W, H) / 540          -- effect sizes scale with canvas size
+  S.mood = moodByName(sc.mood)
+  S.sc = sc
+  S.twin = (S.mood.twin or (sc.twin or 0) > 0)
+  local function sunDir(sx, elDeg)
+    local az = atan((sx - S.cx) / S.f)
+    local el = elDeg * PI / 180
+    local d = { sin(az) * cos(el), sin(el), cos(az) * cos(el) }
+    local s = { d = d, sx = S.cx + S.f * d[1] / d[3], sy = S.hz - S.f * d[2] / d[3], az = az, el = el }
+    return s
+  end
+  S.sun = sunDir(sc.sunx / 100 * W, sc.sunel)
+  -- second sun (twin suns): up and to the side of the first, on the side with more room
+  local side = (sc.sunx > 50) and -1 or 1
+  S.sun2 = sunDir(sc.sunx / 100 * W + side * 0.22 * W, sc.sunel * 0.55 + 7)
+  S.sun2.side = side
+  -- sky gradient LUT over the elevation parameter u = sqrt(sin(elev)) (expands the horizon band)
+  local M = S.mood
+  local LN = 1024
+  local LR, LG, LB = {}, {}, {}
+  for i = 0, LN do
+    local u = i / LN
+    local st = M.sky
+    local k = 1
+    while k < #st - 1 and u > st[k + 1][1] do k = k + 1 end
+    local a, b = st[k], st[k + 1]
+    local t = clamp((u - a[1]) / (b[1] - a[1]), 0, 1)
+    t = t * t * (3 - 2 * t)
+    LR[i] = a[2] + (b[2] - a[2]) * t
+    LG[i] = a[3] + (b[3] - a[3]) * t
+    LB[i] = a[4] + (b[4] - a[4]) * t
+  end
+  S.skyLUT = { LR, LG, LB, LN }
+  local sd, sd2 = S.sun.d, S.sun2.d
+  local sg, s2c, glowK = M.sunGlow, M.sun2Col, M.glowK
+  local twin = S.twin
+  -- sky colour (no sun disc) for a view direction (dx, dy, dz) with dy >= 0 normalised
+  function S.skyDir(dx, dy, dz, gk)
+    local u = dy * 1.5625            -- linear in elevation; u = 1 at ~38 degrees
+    if u < 0 then u = 0 elseif u > 1 then u = 1 end
+    local li = floor(u * LN)
+    if li > LN then li = LN end
+    local r, g, b = LR[li], LG[li], LB[li]
+    local c = dx * sd[1] + dy * sd[2] + dz * sd[3]
+    if c > 1 then c = 1 end
+    local hb = 1 - u; hb = hb * hb * hb      -- horizon band weight
+    local gl = glowK * (0.55 * exp((c - 1) * 9) + 0.35 * exp((c - 1) * 60) + 0.10 * exp((c - 1) * 700))
+    gl = (gl * (0.45 + 0.55 * hb) + hb * 0.10 * glowK * (0.5 + 0.5 * c)) * (gk or 1)
+    r = r + sg[1] * gl; g = g + sg[2] * gl; b = b + sg[3] * gl
+    if twin then
+      local c2 = dx * sd2[1] + dy * sd2[2] + dz * sd2[3]
+      if c2 > 1 then c2 = 1 end
+      local g2 = glowK * 0.6 * (0.45 * exp((c2 - 1) * 14) + 0.55 * exp((c2 - 1) * 120)) * (gk or 1)
+      r = r + s2c[1] * g2; g = g + s2c[2] * g2; b = b + s2c[3] * g2
+    end
+    return r, g, b
+  end
+  -- view direction through pixel centre (x, y)
+  local f, cx, hz = S.f, S.cx, S.hz
+  function S.dirOf(x, y)
+    local dx, dy = (x + 0.5 - cx) / f, (hz - y - 0.5) / f
+    local il = 1 / sqrt(dx * dx + dy * dy + 1)
+    return dx * il, dy * il, il
+  end
+  function S.skyAt(x, y)
+    local dx, dy, dz = S.dirOf(x, y)
+    return S.skyDir(dx, dy, dz)
+  end
+  -- ground-plane distance for a row below the horizon (nil above)
+  function S.groundZ(y)
+    local dy = y + 0.5 - hz
+    if dy <= 0 then return nil end
+    return f * CAM_H / dy
+  end
+  return S
+end
+
+-- soft-shoulder tone map LUT: 0..4 linear-ish -> 0..255
+local TONE_N = 4096
+local TONE = {}
+for i = 0, TONE_N do
+  local x = i / TONE_N * 4
+  local y
+  if x < 0.82 then y = x else y = 0.82 + 0.18 * (1 - exp(-(x - 0.82) / 0.18)) end
+  TONE[i] = floor(clamp(y, 0, 1) * 255 + 0.5)
+end
+local TONE_K = TONE_N / 4
+local function tone8(x)
+  local i = floor(x * TONE_K)
+  if i < 0 then return 0 elseif i > TONE_N then return 255 end
+  return TONE[i]
+end
+local function packRGBA(r, g, b, a)    -- floats 0..~4 colour, alpha 0..1
+  local ai = floor(a * 255 + 0.5)
+  if ai <= 0 then return 0 end
+  if ai > 255 then ai = 255 end
+  return tone8(r) | (tone8(g) << 8) | (tone8(b) << 16) | (ai << 24)
+end
+
+-- ---------------------------------------------------------------------------
+--  Pixel buffers: flat tables of 0xAABBGGRR integers <-> Image.bytes strings
+-- ---------------------------------------------------------------------------
+local function packRows(P, W, H)
+  local fmt = "<" .. string.rep("I4", W)
+  local strs = {}
+  for y = 0, H - 1 do
+    local b0 = y * W + 1
+    strs[y + 1] = spack(fmt, sunpack(P, b0, b0 + W - 1))
+  end
+  return table.concat(strs)
+end
+local function unpackBytes(s, W, H)
+  local fmt = "<" .. string.rep("I4", W)
+  local P, k = {}, 0
+  local pos = 1
+  for _ = 1, H do
+    local row = { sunp(fmt, s, pos) }
+    pos = row[W + 1]
+    for x = 1, W do P[k + x] = row[x] end
+    k = k + W
+  end
+  return P
+end
+-- split packed pixels into float channel tables 0..1 (and alpha)
+local INV255 = {}
+for i = 0, 255 do INV255[i] = i / 255 end
+local function toFloat(P, n)
+  local R, G, B, A = {}, {}, {}, {}
+  for k = 1, n do
+    local v = P[k]
+    R[k] = INV255[v & 255]; G[k] = INV255[(v >> 8) & 255]; B[k] = INV255[(v >> 16) & 255]; A[k] = INV255[(v >> 24) & 255]
+  end
+  return R, G, B, A
+end
+
+-- built-in backdrop (used when there is no active sprite): mood sky above the
+-- horizon, a calm dark sea mirroring it below.
+local function backdrop(S)
+  local W, H = S.W, S.H
+  local P = {}
+  local M = S.mood
+  local wr, wg, wb = M.water[1], M.water[2], M.water[3]
+  local sunTrailX = S.sun.sx
+  for y = 0, H - 1 do
+    local row = y * W
+    local gz = S.groundZ(y)
+    for x = 0, W - 1 do
+      local r, g, b
+      if not gz then
+        r, g, b = S.skyAt(x, y)
+      else
+        local my = 2 * S.hz - y - 1
+        local dx, dy, dz = S.dirOf(x, my)
+        r, g, b = S.skyDir(dx, max(0, dy), dz)
+        local el = (y + 0.5 - S.hz) / S.f
+        local fr = 0.10 + 0.75 * (1 - min(1, el * 3.2)) ^ 4
+        local trail = exp(-((x + 0.5 - sunTrailX) / (W * 0.06 + (y - S.hz) * 0.25)) ^ 2) * 0.35 * fr
+        r = wr + (r - wr) * fr + M.sunGlow[1] * trail
+        g = wg + (g - wg) * fr + M.sunGlow[2] * trail
+        b = wb + (b - wb) * fr + M.sunGlow[3] * trail
+      end
+      P[row + x + 1] = packRGBA(r, g, b, 1)
+    end
+  end
+  return P
+end
+
+-- ---------------------------------------------------------------------------
+--  1997 retro finish: banding (reduced bit depth), ordered or error-diffusion
+--  dither, CRT grain, scanlines, vignette, chroma bleed.  Grain is a function of
+--  (x, y, f mod loop) so it repeats exactly every loop.  Alpha is preserved.
+-- ---------------------------------------------------------------------------
+local BAYER8 = {
+  0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38,
+  60, 28, 52, 20, 62, 30, 54, 22, 3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
+  15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21 }
+local RETRO_DEPTHS = { { "16-bit (thousands of colours)", 5, 6, 5 }, { "15-bit", 5, 5, 5 },
+                       { "12-bit", 4, 4, 4 }, { "8-bit (256 colours, 3-3-2)", 3, 3, 2 } }
+local RETRO_DITHERS = { "Ordered 4x4", "Ordered 8x8", "Floyd-Steinberg", "None (pure banding)" }
+-- opt: depth (index), dither (index), grain 0..1, scan 0..1, vignette 0..1, chroma (px), seed
+local function retroApply(P, W, H, f, opt)
+  local dep = RETRO_DEPTHS[opt.depth or 1]
+  local lr, lg, lb = (1 << dep[2]) - 1, (1 << dep[3]) - 1, (1 << dep[4]) - 1
+  local dith = opt.dither or 1
+  local grain = (opt.grain or 0) * 18
+  local scan = opt.scan or 0
+  local vig = opt.vignette or 0
+  local chroma = opt.chroma or 0
+  local seed = (opt.seed or 7) * 31 + 5
+  local fr = f
+  local out = {}
+  -- chroma bleed: red sampled left, blue sampled right (integer px)
+  local cs = floor(chroma + 0.5)
+  local errR, errG, errB, nR, nG, nB
+  if dith == 3 then
+    errR, errG, errB, nR, nG, nB = {}, {}, {}, {}, {}, {}
+    for x = 0, W + 1 do errR[x] = 0; errG[x] = 0; errB[x] = 0; nR[x] = 0; nG[x] = 0; nB[x] = 0 end
+  end
+  local cx, cy = (W - 1) / 2, (H - 1) / 2
+  local vr = 1 / (cx * cx + cy * cy)
+  for y = 0, H - 1 do
+    local row = y * W
+    local sc = 1 - scan * 0.16 * (((y // max(1, floor(H / 270))) % 2))
+    if dith == 3 then
+      for x = 0, W + 1 do nR[x] = 0; nG[x] = 0; nB[x] = 0 end
+    end
+    for x = 0, W - 1 do
+      local v = P[row + x + 1]
+      local a = v >> 24
+      if a == 0 then
+        out[row + x + 1] = 0
+      else
+        local r = v & 255
+        local g = (v >> 8) & 255
+        local b = (v >> 16) & 255
+        if cs > 0 then
+          local xl, xr = x - cs, x + cs
+          if xl < 0 then xl = 0 end
+          if xr > W - 1 then xr = W - 1 end
+          local vl, vrr = P[row + xl + 1], P[row + xr + 1]
+          if (vl >> 24) > 0 then r = (r + (vl & 255)) * 0.5 end
+          if (vrr >> 24) > 0 then b = (b + ((vrr >> 16) & 255)) * 0.5 end
+        end
+        local m = sc
+        if vig > 0 then
+          local dx, dy = x - cx, y - cy
+          m = m * (1 - vig * 0.55 * ((dx * dx + dy * dy) * vr) ^ 1.3)
+        end
+        local gn = 0
+        if grain > 0 then gn = (hash3(x, y, fr, seed) + hash3(x, y, fr, seed + 1) - 1) * grain end
+        r = r * m + gn; g = g * m + gn; b = b * m + gn
+        local rr, gg, bb
+        if dith == 3 then
+          r = r + errR[x + 1]; g = g + errG[x + 1]; b = b + errB[x + 1]
+          rr = floor(clamp(r, 0, 255) / 255 * lr + 0.5)
+          gg = floor(clamp(g, 0, 255) / 255 * lg + 0.5)
+          bb = floor(clamp(b, 0, 255) / 255 * lb + 0.5)
+          local er, eg, eb = r - rr * 255 / lr, g - gg * 255 / lg, b - bb * 255 / lb
+          errR[x + 2] = errR[x + 2] + er * 0.4375; errG[x + 2] = errG[x + 2] + eg * 0.4375; errB[x + 2] = errB[x + 2] + eb * 0.4375
+          nR[x] = nR[x] + er * 0.1875; nG[x] = nG[x] + eg * 0.1875; nB[x] = nB[x] + eb * 0.1875
+          nR[x + 1] = nR[x + 1] + er * 0.3125; nG[x + 1] = nG[x + 1] + eg * 0.3125; nB[x + 1] = nB[x + 1] + eb * 0.3125
+          nR[x + 2] = nR[x + 2] + er * 0.0625; nG[x + 2] = nG[x + 2] + eg * 0.0625; nB[x + 2] = nB[x + 2] + eb * 0.0625
+        else
+          local th = 0.5
+          if dith == 1 then th = (BAYER8[((y % 4) * 2) * 8 + (x % 4) * 2 + 1] / 64) + 0.03125
+          elseif dith == 2 then th = (BAYER8[(y % 8) * 8 + (x % 8) + 1] + 0.5) / 64 end
+          rr = floor(clamp(r, 0, 255) / 255 * lr + th)
+          gg = floor(clamp(g, 0, 255) / 255 * lg + th)
+          bb = floor(clamp(b, 0, 255) / 255 * lb + th)
+        end
+        if rr > lr then rr = lr elseif rr < 0 then rr = 0 end
+        if gg > lg then gg = lg elseif gg < 0 then gg = 0 end
+        if bb > lb then bb = lb elseif bb < 0 then bb = 0 end
+        local r8 = floor(rr * 255 / lr + 0.5)
+        local g8 = floor(gg * 255 / lg + 0.5)
+        local b8 = floor(bb * 255 / lb + 0.5)
+        out[row + x + 1] = r8 | (g8 << 8) | (b8 << 16) | (a << 24)
+      end
+    end
+    if dith == 3 then
+      errR, nR = nR, errR; errG, nG = nG, errG; errB, nB = nB, errB
+    end
+  end
+  return out
+end
+local RETRO_PRESET = { depth = 1, dither = 1, grain = 0.35, scan = 0, vignette = 0, chroma = 0 }
+
+-- separable box blur on a float channel (radius r, wraps nothing: clamps)
+local function boxBlur(src, W, H, r, dst)
+  dst = dst or {}
+  if r < 1 then for k = 1, W * H do dst[k] = src[k] end return dst end
+  local tmp = {}
+  local inv = 1 / (2 * r + 1)
+  for y = 0, H - 1 do
+    local row = y * W
+    local acc = 0
+    for i = -r, r do acc = acc + src[row + clamp(i, 0, W - 1) + 1] end
+    for x = 0, W - 1 do
+      tmp[row + x + 1] = acc * inv
+      local xa, xr = x + r + 1, x - r
+      if xa > W - 1 then xa = W - 1 end
+      if xr < 0 then xr = 0 end
+      acc = acc + src[row + xa + 1] - src[row + xr + 1]
+    end
+  end
+  for x = 0, W - 1 do
+    local acc = 0
+    for i = -r, r do acc = acc + tmp[clamp(i, 0, H - 1) * W + x + 1] end
+    for y = 0, H - 1 do
+      dst[y * W + x + 1] = acc * inv
+      local ya, yr = y + r + 1, y - r
+      if ya > H - 1 then ya = H - 1 end
+      if yr < 0 then yr = 0 end
+      acc = acc + tmp[ya * W + x + 1] - tmp[yr * W + x + 1]
+    end
+  end
+  return dst
+end
+-- downsample a float channel by integer factor k (box), and bilinear upsample back
+local function downK(src, W, H, k)
+  local w, h = ceil(W / k), ceil(H / k)
+  local out = {}
+  for y = 0, h - 1 do
+    for x = 0, w - 1 do
+      local s, n = 0, 0
+      for yy = y * k, min(H - 1, y * k + k - 1) do
+        local row = yy * W
+        for xx = x * k, min(W - 1, x * k + k - 1) do s = s + src[row + xx + 1]; n = n + 1 end
+      end
+      out[y * w + x + 1] = s / n
+    end
+  end
+  return out, w, h
+end
+local function upK(src, w, h, W, H, k, out)
+  out = out or {}
+  for y = 0, H - 1 do
+    local fy = (y + 0.5) / k - 0.5
+    if fy < 0 then fy = 0 end
+    local y0 = floor(fy); local ty = fy - y0
+    if y0 >= h - 1 then y0 = h - 1; ty = 0 end
+    local y1 = min(h - 1, y0 + 1)
+    local r0, r1 = y0 * w, y1 * w
+    for x = 0, W - 1 do
+      local fx = (x + 0.5) / k - 0.5
+      if fx < 0 then fx = 0 end
+      local x0 = floor(fx); local tx = fx - x0
+      if x0 >= w - 1 then x0 = w - 1; tx = 0 end
+      local x1 = min(w - 1, x0 + 1)
+      local a = src[r0 + x0 + 1] + (src[r0 + x1 + 1] - src[r0 + x0 + 1]) * tx
+      local b = src[r1 + x0 + 1] + (src[r1 + x1 + 1] - src[r1 + x0 + 1]) * tx
+      out[y * W + x + 1] = a + (b - a) * ty
+    end
+  end
+  return out
+end
+-- ===========================================================================
+--  3D HUB hidden imagery (Christian only): dove, cross, cherubim wings.
+--  Anti-aliased coverage masks; each tool decides how the light is drawn.
+-- ===========================================================================
+local DOVE_PTS = {0.060,0.470,0.070,0.458,0.080,0.447,0.090,0.436,0.100,0.427,0.111,0.419,0.121,0.411,0.132,0.405,0.143,0.400,0.154,0.395,0.166,0.392,0.178,0.391,0.190,0.390,0.204,0.391,0.218,0.392,0.230,0.395,0.241,0.399,0.252,0.403,0.261,0.409,0.270,0.415,0.279,0.421,0.287,0.428,0.295,0.435,0.302,0.443,0.310,0.450,0.315,0.426,0.318,0.401,0.321,0.373,0.323,0.344,0.323,0.312,0.323,0.279,0.321,0.243,0.317,0.206,0.313,0.167,0.307,0.127,0.299,0.084,0.290,0.040,0.297,0.036,0.304,0.035,0.311,0.037,0.318,0.042,0.324,0.048,0.330,0.057,0.336,0.067,0.341,0.079,0.347,0.092,0.351,0.106,0.356,0.121,0.360,0.137,0.367,0.133,0.374,0.132,0.381,0.134,0.388,0.138,0.394,0.145,0.400,0.154,0.406,0.164,0.411,0.176,0.417,0.189,0.421,0.203,0.426,0.218,0.430,0.233,0.437,0.230,0.444,0.229,0.451,0.231,0.458,0.235,0.464,0.242,0.470,0.250,0.476,0.261,0.481,0.273,0.487,0.286,0.491,0.300,0.496,0.315,0.500,0.330,0.511,0.298,0.524,0.265,0.538,0.233,0.556,0.202,0.575,0.172,0.598,0.143,0.623,0.114,0.651,0.088,0.683,0.063,0.718,0.040,0.757,0.019,0.800,0.000,0.807,0.005,0.810,0.011,0.812,0.018,0.811,0.025,0.808,0.034,0.803,0.043,0.796,0.053,0.788,0.063,0.779,0.073,0.768,0.084,0.757,0.095,0.745,0.105,0.752,0.110,0.755,0.116,0.757,0.123,0.756,0.130,0.753,0.139,0.748,0.148,0.741,0.158,0.733,0.168,0.724,0.178,0.713,0.189,0.702,0.200,0.690,0.210,0.697,0.215,0.700,0.221,0.702,0.228,0.701,0.235,0.698,0.244,0.693,0.253,0.686,0.263,0.678,0.273,0.669,0.283,0.658,0.294,0.647,0.305,0.635,0.315,0.642,0.320,0.645,0.326,0.647,0.333,0.646,0.340,0.643,0.349,0.638,0.358,0.631,0.368,0.623,0.378,0.614,0.388,0.603,0.399,0.592,0.410,0.580,0.420,0.605,0.425,0.630,0.428,0.655,0.430,0.680,0.431,0.706,0.431,0.731,0.429,0.757,0.425,0.783,0.419,0.809,0.410,0.836,0.399,0.863,0.386,0.890,0.370,0.900,0.366,0.910,0.362,0.920,0.360,0.929,0.360,0.939,0.360,0.948,0.361,0.956,0.364,0.964,0.367,0.972,0.371,0.978,0.377,0.985,0.383,0.990,0.390,0.984,0.400,0.980,0.409,0.977,0.418,0.977,0.427,0.977,0.436,0.979,0.445,0.981,0.454,0.983,0.463,0.986,0.472,0.988,0.481,0.989,0.490,0.990,0.500,0.983,0.508,0.979,0.516,0.975,0.524,0.973,0.533,0.971,0.541,0.969,0.550,0.967,0.559,0.964,0.567,0.960,0.576,0.956,0.584,0.949,0.592,0.940,0.600,0.920,0.595,0.900,0.589,0.880,0.584,0.860,0.578,0.840,0.572,0.820,0.566,0.800,0.561,0.780,0.556,0.760,0.551,0.740,0.547,0.720,0.543,0.700,0.540,0.669,0.559,0.636,0.575,0.601,0.588,0.564,0.599,0.527,0.607,0.490,0.611,0.453,0.613,0.416,0.611,0.379,0.606,0.344,0.598,0.311,0.586,0.280,0.570,0.265,0.563,0.250,0.555,0.235,0.548,0.221,0.541,0.206,0.534,0.193,0.527,0.179,0.521,0.166,0.516,0.153,0.511,0.142,0.507,0.130,0.503,0.120,0.500,0.115,0.497,0.110,0.495,0.105,0.492,0.100,0.490,0.095,0.487,0.090,0.485,0.085,0.482,0.080,0.480,0.075,0.477,0.070,0.475,0.065,0.473}
+-- coverage mask of a polygon (normalised points), 4 sub-scanlines per pixel,
+-- exact horizontal coverage.  X = ox + x*sx (mirrored when flip), Y = oy + y*sy
+local function polyMask(pts, ox, oy, sx, sy, flip, W, H)
+  local n = #pts // 2
+  local X, Y = {}, {}
+  local minx, maxx, miny, maxy = math.huge, -math.huge, math.huge, -math.huge
+  for i = 1, n do
+    local px, py = pts[2 * i - 1], pts[2 * i]
+    if flip then px = 1 - px end
+    X[i] = ox + px * sx; Y[i] = oy + py * sy
+    minx = min(minx, X[i]); maxx = max(maxx, X[i]); miny = min(miny, Y[i]); maxy = max(maxy, Y[i])
+  end
+  local x0, y0 = max(0, floor(minx)), max(0, floor(miny))
+  local x1, y1 = min(W - 1, ceil(maxx)), min(H - 1, ceil(maxy))
+  local mw, mh = x1 - x0 + 1, y1 - y0 + 1
+  local M = {}
+  if mw < 1 or mh < 1 then return { x0 = 0, y0 = 0, w = 0, h = 0, M = M } end
+  for k = 1, mw * mh do M[k] = 0 end
+  local xs = {}
+  for py = y0, y1 do
+    for sub = 0, 3 do
+      local sy_ = py + (sub + 0.5) / 4
+      local cnt = 0
+      for i = 1, n do
+        local j = (i % n) + 1
+        local ya, yb = Y[i], Y[j]
+        if (ya <= sy_ and yb > sy_) or (yb <= sy_ and ya > sy_) then
+          cnt = cnt + 1
+          xs[cnt] = X[i] + (sy_ - ya) / (yb - ya) * (X[j] - X[i])
+        end
+      end
+      for i = cnt + 1, #xs do xs[i] = nil end
+      table.sort(xs)
+      local row = (py - y0) * mw
+      for s = 1, cnt - 1, 2 do
+        local a, b = xs[s] - x0, xs[s + 1] - x0
+        if a < 0 then a = 0 end
+        if b > mw then b = mw end
+        if b > a then
+          local ia, ib = floor(a), floor(b)
+          if ia == ib then
+            if ia < mw then M[row + ia + 1] = M[row + ia + 1] + (b - a) * 0.25 end
+          else
+            M[row + ia + 1] = M[row + ia + 1] + (ia + 1 - a) * 0.25
+            for q = ia + 1, ib - 1 do M[row + q + 1] = M[row + q + 1] + 0.25 end
+            if ib < mw then M[row + ib + 1] = M[row + ib + 1] + (b - ib) * 0.25 end
+          end
+        end
+      end
+    end
+  end
+  for k = 1, mw * mh do if M[k] > 1 then M[k] = 1 end end
+  return { x0 = x0, y0 = y0, w = mw, h = mh, M = M }
+end
+
+-- dove (flying; faces left unless flip).  (cx, cy) = centre, size = wingspan-ish width
+local function doveMask(cx, cy, size, flip, W, H)
+  return polyMask(DOVE_PTS, cx - size * 0.5, cy - size * 0.33, size, size, flip, W, H)
+end
+
+-- Latin cross, (cx, cy) = centre of the crossing, h = total height, t = bar thickness
+local function crossMask(cx, top, h, t, W, H)
+  local aw = h * 0.62
+  local cy = top + h * 0.30
+  local ht = t * 0.5
+  local pts = {}
+  local function p(x, y) pts[#pts + 1] = x; pts[#pts + 1] = y end
+  p(cx - ht, top); p(cx + ht, top); p(cx + ht, cy - ht); p(cx + aw / 2, cy - ht); p(cx + aw / 2, cy + ht)
+  p(cx + ht, cy + ht); p(cx + ht, top + h); p(cx - ht, top + h); p(cx - ht, cy + ht); p(cx - aw / 2, cy + ht)
+  p(cx - aw / 2, cy - ht); p(cx - ht, cy - ht)
+  return polyMask(pts, 0, 0, 1, 1, false, W, H)
+end
+
+-- cherubim wings: a pair of raised, feathered wings rooted at (cx, cy); S = wing length
+local WING_FEATHERS = nil
+local function wingFeathers()
+  if WING_FEATHERS then return WING_FEATHERS end
+  local F = {}
+  local tiers = { { 17, 1.00, 0.058, 0 }, { 13, 0.58, 0.064, 1 }, { 10, 0.33, 0.068, 2 } }
+  for _, tr in ipairs(tiers) do
+    local n, lk, w, ti = tr[1], tr[2], tr[3], tr[4]
+    for i = 0, n - 1 do
+      local s = (i + 0.5) / n
+      local ax = 0.06 + 0.62 * sin(s * 1.25)
+      local ay = -0.04 - 0.70 * (1 - cos(s * 1.5))
+      local ang = (-95 + 150 * s ^ 1.2) * PI / 180
+      local L = (0.30 + 0.50 * s) * lk
+      F[#F + 1] = { ax, ay, ang, L, w * (1 - 0.2 * s), ti }
+    end
+  end
+  table.sort(F, function(a, b) return a[4] > b[4] end)
+  WING_FEATHERS = F
+  return F
+end
+local function wingsMask(cx, cy, S, W, H)
+  local x0 = max(0, floor(cx - 1.15 * S)); local x1 = min(W - 1, ceil(cx + 1.15 * S))
+  local y0 = max(0, floor(cy - 1.25 * S)); local y1 = min(H - 1, ceil(cy + 0.45 * S))
+  local mw, mh = x1 - x0 + 1, y1 - y0 + 1
+  local M = {}
+  if mw < 1 or mh < 1 then return { x0 = 0, y0 = 0, w = 0, h = 0, M = M } end
+  for k = 1, mw * mh do M[k] = 0 end
+  for side = -1, 1, 2 do
+    for _, fe in ipairs(wingFeathers()) do
+      local ax, ay, a, L, w, ti = fe[1], fe[2], fe[3], fe[4], fe[5], fe[6]
+      local dx, dy = cos(a) * side, -sin(a)
+      local bx, by = cx + side * ax * S, cy + ay * S
+      local ccx, ccy = bx + dx * S * L * 0.5, by + dy * S * L * 0.5
+      local hl, hw = S * L * 0.5, S * w
+      local ext = hl + hw
+      local fx0, fx1 = max(x0, floor(ccx - ext)), min(x1, ceil(ccx + ext))
+      local fy0, fy1 = max(y0, floor(ccy - ext)), min(y1, ceil(ccy + ext))
+      local aa = hw * 0.8
+      for py = fy0, fy1 do
+        local row = (py - y0) * mw
+        local qy = py + 0.5 - ccy
+        for px = fx0, fx1 do
+          local qx = px + 0.5 - ccx
+          local u = (qx * dx + qy * dy) / hl
+          local v = (-qx * dy + qy * dx) / hw
+          local uc = u; if uc < 0 then uc = 0 elseif uc > 1 then uc = 1 end
+          local sh = 1 - 0.6 * uc * uc
+          if sh < 0.15 then sh = 0.15 end
+          local vv = v / sh
+          local r = sqrt(u * u + vv * vv)
+          local cov = (1 - r) * aa
+          if cov > 0 then
+            if cov > 1 then cov = 1 end
+            local av = abs(v); if av > 1 then av = 1 end
+            local shade = (0.70 + 0.30 * (1 - av)) * (1 - 0.10 * ti)
+            local k = row + px - x0 + 1
+            M[k] = M[k] * (1 - cov) + cov * shade
+          end
+        end
+      end
+    end
+  end
+  return { x0 = x0, y0 = y0, w = mw, h = mh, M = M }
+end
+
+-- blurred (glow) copy of a mask, padded by 3r
+local function maskGlow(m, r)
+  r = max(1, floor(r + 0.5))
+  local pad = 3 * r
+  local w, h = m.w + 2 * pad, m.h + 2 * pad
+  local A = {}
+  for k = 1, w * h do A[k] = 0 end
+  for y = 0, m.h - 1 do
+    for x = 0, m.w - 1 do A[(y + pad) * w + x + pad + 1] = m.M[y * m.w + x + 1] end
+  end
+  local B = boxBlur(A, w, h, max(1, floor(r)))
+  B = boxBlur(B, w, h, max(1, floor(r)))
+  return { x0 = m.x0 - pad, y0 = m.y0 - pad, w = w, h = h, M = B }
+end
+local function maskAt(m, x, y)
+  local lx, ly = x - m.x0, y - m.y0
+  if lx < 0 or ly < 0 or lx >= m.w or ly >= m.h then return 0 end
+  return m.M[ly * m.w + lx + 1]
+end
+
+-- pick the dove's x so it sits in open sky: least scenery coverage (OA) in its box,
+-- with a mild preference for the side away from the sun
+function pickDoveX(OA, W, H, cy, size, pref)
+  local best, bx = 1e30, W * 0.5 + pref * W * 0.2
+  local hw, hh = size * 0.6, size * 0.4
+  for i = 0, 14 do
+    local cx = W * (0.15 + i * 0.05)
+    local s, n = 0, 0
+    for y = max(0, floor(cy - hh)), min(H - 1, floor(cy + hh)), 2 do
+      for x = max(0, floor(cx - hw)), min(W - 1, floor(cx + hw)), 2 do
+        s = s + (OA[y * W + x + 1] or 0); n = n + 1
+      end
+    end
+    local cost = s / max(1, n) + 0.08 * abs((cx - W * 0.5) / W - pref * 0.2)
+    if cost < best then best, bx = cost, cx end
+  end
+  return bx
+end
+-- ===========================================================================
+--  STORM CLOUDS  -  a perspective cloud deck and thunderheads on the horizon
+-- ===========================================================================
+local TOOL = {
+  id = "clouds", title = "Storm Clouds", layerName = "Storm Clouds",
+  blurb = { "A cloud deck in true perspective with sun-lit edges and silver linings,",
+            "plus towering thunderheads on the horizon. Sits behind scenery (uses Depth)." },
+  kind = "sky", blend = "normal", usesCam = true,
+  timeHint = "Still: about 1 s at 540x540.  Animate, 128 frames: about 1 min.",
+  options = {
+    { id = "style", label = "Clouds", type = "combo", default = "storm",
+      options = { { "storm", "Storm deck + thunderheads" }, { "deck", "Overcast deck" }, { "cumulus", "Fair cumulus" },
+                  { "thunder", "Thunderheads only" }, { "cirrus", "High cirrus streaks" } } },
+    { id = "cover", label = "Coverage %", type = "slider", min = 0, max = 100, default = 58 },
+    { id = "dark", label = "Darkness %", type = "slider", min = 0, max = 200, default = 100 },
+    { id = "lift", label = "Cloud height %", type = "slider", min = 40, max = 250, default = 100 },
+    { id = "wind", label = "Wind (animate)", type = "combo", default = "slow",
+      options = { { "none", "Calm (boil only)" }, { "slow", "Slow drift" }, { "fast", "Fast drift" } } },
+    { id = "silver", label = "Light", type = "check", text = "Silver linings and sun breaks", default = true },
+  },
+  hidden = { { "none", "None" }, { "wings", "Cherubim wings in the clouds" }, { "dove", "Dove-shaped cloud" },
+             { "cross", "Cross of light in the clouds" } },
+}
+
+-- mip pyramid of a square tileable texture
+local function texMips(T, N)
+  local L = { { T, N } }
+  while N > 1 do
+    local n = N // 2
+    local S = {}
+    for y = 0, n - 1 do
+      local r0, r1 = 2 * y * N, (2 * y + 1) * N
+      for x = 0, n - 1 do
+        S[y * n + x + 1] = (T[r0 + 2 * x + 1] + T[r0 + 2 * x + 2] + T[r1 + 2 * x + 1] + T[r1 + 2 * x + 2]) * 0.25
+      end
+    end
+    T, N = S, n
+    L[#L + 1] = { T, N }
+  end
+  return L
+end
+-- trilinear sample, (u, v) in level-0 texels, lod >= 0
+local function texLod(L, u, v, lod)
+  local nl = #L
+  if lod <= 0 then local t = L[1]; return texSample(t[1], t[2], t[2], u, v) end
+  if lod >= nl - 1 then return L[nl][1][1] end
+  local i = floor(lod)
+  local fr_ = lod - i
+  local a, b = L[i + 1], L[i + 2]
+  local sa = 0.5 ^ i
+  local va = texSample(a[1], a[2], a[2], u * sa - 0.5 + 0.5 * sa, v * sa - 0.5 + 0.5 * sa)
+  local sb = sa * 0.5
+  local vb = texSample(b[1], b[2], b[2], u * sb - 0.5 + 0.5 * sb, v * sb - 0.5 + 0.5 * sb)
+  return va + (vb - va) * fr_
+end
+
+function TOOL.build(ctx)
+  local S, O = ctx.S, ctx.O
+  local W, H, M = S.W, S.H, S.mood
+  local N = W * H
+  local f, cx, hz = S.f, S.cx, S.hz
+  local mn = min(W, H)
+  local style = O.style
+  local TN = 256
+  local cirrus = (style == "cirrus")
+  local cum = (style == "cumulus")
+  local T0 = makeFbmTex(TN, TN, S.seed * 3 + 1, { oct = 7, base = cirrus and 3 or 4, gain = cum and 0.45 or 0.52 })
+  local T1 = makeFbmTex(TN, TN, S.seed * 3 + 2, { oct = 6, base = 8, gain = 0.5 })
+  local L0, L1 = texMips(T0, TN), texMips(T1, TN)
+  local NB = 1024
+  local B1 = makeNoise1D(NB, S.seed * 5 + 3, 6)
+  local B2 = makeNoise1D(NB, S.seed * 5 + 4, 4)
+  local TB = makeFbmTex(TN, TN, S.seed * 3 + 9, { oct = 6, base = 6, gain = 0.55 })
+
+  local hasDeck = style ~= "thunder"
+  local hasBanks = (style == "storm" or style == "thunder")
+  local cover = O.cover / 100
+  local darkK = O.dark / 100
+  local hc = 26 * O.lift / 100 * (cirrus and 2.2 or 1)       -- deck height above the eye
+  local texPer = TN / S.P                                     -- texels per world unit (period P)
+  local ustr = cirrus and 0.22 or 1                           -- cirrus: stretched along x
+  local windD = ((O.wind == "fast") and 26 or ((O.wind == "slow") and 11 or 0)) * TN / S.P   -- texels of drift per cycle
+  local sd = S.sun.d
+  local ssx, ssy = S.sun.sx, S.sun.sy
+  -- light offset toward the sun in texture space (for self-shadowing)
+  local la = atan(sd[1], sd[3])
+  local lu, lv = sin(la) * 7, cos(la) * 7
+  local cLit, cDark, cMid = M.cloudLit, M.cloudDark, M.cloudMid
+  local hazeC = M.haze
+  local twin = S.twin
+  local sd2 = S.sun2.d
+  local s2c = M.sun2Col
+
+  -- hidden imagery masks (screen space)
+  local hid = S.hidden
+  local hm, hg = nil, nil
+  if hid == "wings" then
+    local wy = max(mn * 0.16, ssy - 0.14 * mn)
+    hm = wingsMask(ssx, wy, 0.26 * mn, W, H)
+    hg = maskGlow(hm, 0.03 * mn)
+  elseif hid == "dove" then
+    local side = (S.sc.sunx > 50) and -1 or 1
+    hm = doveMask(cx + side * W * 0.18, max(mn * 0.15, hz * 0.32), 0.24 * mn, side < 0, W, H)
+    hg = maskGlow(hm, 0.025 * mn)
+  elseif hid == "cross" then
+    local ch = 0.62 * mn
+    hm = crossMask(ssx, ssy - ch * 0.30, ch, 0.075 * mn, W, H)
+    hg = maskGlow(hm, 0.045 * mn)
+  end
+  local snS = 420 / mn
+  local function hidAt(x, y)
+    if not hm then return 0, 0 end
+    local a = maskAt(hm, x, y)
+    local gx, gy = x - hg.x0, y - hg.y0
+    local g = 0
+    if gx >= 0 and gy >= 0 and gx < hg.w and gy < hg.h then g = hg.M[gy * hg.w + gx + 1] end
+    return a, g
+  end
+
+  -- sky matte from the depth layer: 1 = open sky, soft at silhouettes
+  local skyM = nil
+  local function buildMatte(D8)
+    if not D8 then skyM = nil; return end
+    local A = {}
+    for k = 1, N do A[k] = (D8[k] >= 255) and 1 or 0 end
+    skyM = boxBlur(A, W, H, 1)
+    for k = 1, N do if A[k] == 0 then skyM[k] = 0 else skyM[k] = min(1, skyM[k] * 1.6 - 0.6 > 0 and skyM[k] * 1.6 - 0.6 or 0) end end
+    for k = 1, N do if A[k] == 1 then skyM[k] = max(skyM[k], 0.35) end end
+  end
+
+  local yTop = floor(hz)                         -- rows 0..yTop-1 (+ the horizon row, partially)
+  local out = {}
+
+  -- ---------------------------------------------------------------- thunderhead puffs
+  local puffs = {}
+  if hasBanks then
+    local prng = newRng(S.seed * 31 + 7)
+    local lift = O.lift / 100 * ((style == "storm") and 0.8 or 1)
+    local function tower(xc, Ht, Wt, anvil)
+      local n = floor(30 + Ht / mn * 110)
+      for j = 1, n do
+        local hj = prng() ^ 0.75
+        local r = Wt * 0.24 * (1 - 0.40 * hj) * (0.7 + 0.5 * prng())
+        local spread = Wt * 0.5 * (1 - 0.55 * hj)
+        puffs[#puffs + 1] = { x = xc + (prng() - 0.5) * 2 * spread, y = hz - hj * Ht + r * 0.3, r = r,
+                              z = prng() * 0.7 + hj * 0.3, ph = prng() * TAU, ph2 = prng() * TAU, sd = prng() * 100 }
+      end
+      if anvil then
+        for j = 1, floor(n * 0.35) do
+          local u = prng() * 2 - 1
+          local r = Wt * 0.13 * (1 - 0.6 * abs(u)) * (0.7 + 0.5 * prng())
+          puffs[#puffs + 1] = { x = xc + u * Wt * 0.95, y = hz - Ht * (0.93 + 0.03 * prng()) + u * u * Ht * 0.05, r = r,
+                                z = 0.9 + prng() * 0.1, ph = prng() * TAU, ph2 = prng() * TAU, sd = prng() * 100 }
+        end
+      end
+    end
+    local nT = floor(5 + 4 * cover)
+    for i = 1, nT do
+      local xc = W * (-0.1 + 1.2 * (i - 0.5 + (prng() - 0.5) * 0.7) / nT)
+      local Ht = mn * (0.10 + 0.26 * prng() ^ 1.3) * lift
+      if i == floor(nT * 0.5 + 0.5) then Ht = mn * 0.36 * lift end
+      tower(xc, Ht, Ht * (0.7 + 0.5 * prng()), false)
+    end
+    -- a low continuous bank along the horizon
+    for i = 1, floor(W / mn * 60) do
+      local r = mn * (0.015 + 0.03 * prng())
+      puffs[#puffs + 1] = { x = prng() * W, y = hz - r * (0.2 + 0.9 * prng()), r = r, z = prng() * 0.4,
+                            ph = prng() * TAU, ph2 = prng() * TAU, sd = prng() * 100 }
+    end
+    table.sort(puffs, function(a, b) return a.z < b.z end)
+  end
+  local BR, BG, BB, BA = nil, nil, nil, nil
+  local Esum, Amax = {}, {}
+  local TBD = makeFbmTex(TN, TN, S.seed * 3 + 11, { oct = 6, base = 8, gain = 0.6 })
+  local KS = 0.035 * mn                      -- smooth-union softness (pixels)
+  local function renderBanks(t)
+    BR, BG, BB, BA = {}, {}, {}, {}
+    local yb = min(H - 1, yTop + 1)
+    local NB_ = (yb + 1) * W
+    for k = 1, NB_ do Esum[k] = 0; Amax[k] = 0 end
+    for k = 1, N do BR[k] = 0; BG[k] = 0; BB[k] = 0; BA[k] = 0 end
+    local bo = TAU * t
+    -- 1. smooth union of puff height fields: H = KS * log(sum exp(h / KS))
+    for _, p in ipairs(puffs) do
+      local px = p.x + p.r * 0.07 * cos(bo + p.ph)
+      local py = p.y + p.r * 0.05 * sin(bo + p.ph)
+      local pr = p.r * (1 + 0.04 * sin(bo + p.ph2))
+      local zb = p.z * mn * 0.25
+      local x0, x1 = max(0, floor(px - pr)), min(W - 1, ceil(px + pr))
+      local y0, y1 = max(0, floor(py - pr)), min(yb, ceil(py + pr))
+      local ir = 1 / pr
+      for y = y0, y1 do
+        local row = y * W
+        local ny_ = (py - y - 0.5) * ir
+        for x = x0, x1 do
+          local nx_ = (x + 0.5 - px) * ir
+          local d2 = nx_ * nx_ + ny_ * ny_
+          if d2 < 1 then
+            local k = row + x + 1
+            local h = zb + pr * sqrt(1 - d2)
+            Esum[k] = Esum[k] + exp(h / KS - 40)
+            local cov = 1 - smoothstep(0.80, 1.0, sqrt(d2))
+            if cov > Amax[k] then Amax[k] = cov end
+          end
+        end
+      end
+    end
+    -- 2. height field with billowy detail
+    local HF = {}
+    for k = 1, NB_ do
+      local e = Esum[k]
+      if e > 0 then
+        local x = (k - 1) % W; local y = (k - 1) // W
+        HF[k] = KS * (log(e) + 40)
+      else HF[k] = 0 end
+    end
+    HF = boxBlur(HF, W, yb + 1, max(1, floor(mn * 0.007 + 0.5)))
+    local ds = 300 / mn
+    for k = 1, NB_ do
+      if Amax[k] > 0 then
+        local x = (k - 1) % W; local y = (k - 1) // W
+        HF[k] = HF[k] + (texSample(TBD, TN, TN, x * ds, y * ds) - 0.5) * mn * 0.028
+      end
+    end
+    -- 3. shade from the gradient
+    local dk = darkK
+    for y = 0, yb do
+      local row = y * W
+      for x = 0, W - 1 do
+        local k = row + x + 1
+        local a = Amax[k]
+        if a > 0 then
+          local hc_ = HF[k]
+          local hl = (x > 0 and Amax[k - 1] > 0) and HF[k - 1] or hc_ - 2
+          local hr = (x < W - 1 and Amax[k + 1] > 0) and HF[k + 1] or hc_ - 2
+          local hu = (y > 0 and Amax[k - W] > 0) and HF[k - W] or hc_ - 2
+          local hd = (y < yb and Amax[k + W] > 0) and HF[k + W] or hc_ - 2
+          local gx, gy = (hr - hl) * 0.5, (hu - hd) * 0.5
+          local nx_, ny_, nz = -gx, -gy, 1
+          local il = 1 / sqrt(nx_ * nx_ + ny_ * ny_ + 1)
+          nx_, ny_, nz = nx_ * il, ny_ * il, nz * il
+          -- light from the sun's screen position, behind the clouds
+          local lx, ly = ssx - x, y - ssy
+          local ll = sqrt(lx * lx + ly * ly) + 1e-6
+          local nearSun = exp(-ll / (mn * 0.5))
+          local lz = -0.3
+          local lxn, lyn = lx / ll * 0.95, ly / ll * 0.95
+          local ndl = nx_ * lxn + ny_ * lyn + nz * lz
+          local lam = max(0, ndl)
+          local wrap = max(0, (ndl + 0.5) / 1.5)
+          local rim = lam * (1 - nz) * (0.5 + 1.5 * nearSun)
+          local amb = (0.62 + 0.38 * ny_) * (1.35 - 0.5 * dk)
+          local lt = wrap * 0.35 + lam * 0.6 * (0.4 + 0.6 * nearSun)
+          local r = cDark[1] * amb + (cMid[1] - cDark[1]) * wrap * 0.6 + cLit[1] * (lt + rim * 1.3)
+          local g = cDark[2] * amb + (cMid[2] - cDark[2]) * wrap * 0.6 + cLit[2] * (lt + rim * 1.3)
+          local b = cDark[3] * amb + (cMid[3] - cDark[3]) * wrap * 0.6 + cLit[3] * (lt + rim * 1.3)
+          local hzf = 1 - smoothstep(0, mn * 0.08, hz - y)
+          r = r + (hazeC[1] * 0.85 - r) * hzf * 0.8; g = g + (hazeC[2] * 0.85 - g) * hzf * 0.8; b = b + (hazeC[3] * 0.85 - b) * hzf * 0.8
+          BR[k] = r * a; BG[k] = g * a; BB[k] = b * a; BA[k] = a
+        end
+      end
+    end
+  end
+  local banksT = nil
+  local depthD = nil
+  local R_ = {}
+  R_.depthStatic = true
+  function R_.frame(fr, t)
+    local D8 = ctx.getDepth(fr)
+    if D8 ~= depthD then depthD = D8; buildMatte(D8) end
+    local camZ = (S.glide > 0) and (t * S.P * S.glide) or 0
+    -- wind: two drifting copies cross-faded (flow), so any drift speed loops seamlessly
+    local fa = t % 1
+    local fb = (t + 0.5) % 1
+    local wA, wB = 1 - abs(2 * fa - 1), 1 - abs(2 * fb - 1)
+    local wn = 1 / sqrt(wA * wA + wB * wB)
+    wA, wB = wA * wn, wB * wn
+    local duA, duB = windD * (fa - 0.5), windD * (fb - 0.5)
+    if windD == 0 then wA, wB, duA, duB = 0, 1, 0, 0 end
+    local function nb(L, u, v, lod)
+      if wA == 0 then return texLod(L, u + duB, v, lod) end
+      return 0.5 + wA * (texLod(L, u + duA, v, lod) - 0.5) + wB * (texLod(L, u + duB, v, lod) - 0.5)
+    end
+    local bo = TAU * t
+    local bu, bv = cos(bo) * 5, sin(bo) * 5           -- boil: a circular path in texture space
+    for k = 1, N do out[k] = 0 end
+    if hasBanks and (banksT == nil or (S.anim and banksT ~= t)) then renderBanks(t); banksT = t end
+    for y = 0, min(H - 1, yTop + 1) do
+      local yn = (hz - y - 0.5) / f
+      local row = y * W
+      -- deck: distance and filter width for this row
+      local Z, lod, fog = nil, 0, 0
+      if hasDeck and yn > 0.0005 then
+        Z = hc / yn
+        local fpy = Z * Z / (hc * f) * texPer
+        local fpx = Z / f * texPer * ustr
+        local fp = max(fpx, fpy * 0.8)
+        lod = (fp > 1) and (log(fp) / log(2)) or 0
+        fog = 1 - exp(-Z / (M.hazeDist * 1.6))
+      end
+      for x = 0, W - 1 do
+        local k = row + x + 1
+        local sm = skyM and skyM[k] or 1
+        if sm > 0 then
+          local xn = (x + 0.5 - cx) / f
+          local il = 1 / sqrt(xn * xn + yn * yn + 1)
+          local dx, dy, dz = xn * il, yn * il, il
+          local cs = dx * sd[1] + dy * sd[2] + dz * sd[3]
+          local ph = exp((cs - 1) * 10)                 -- forward-scatter toward the sun
+          local ph2 = exp((cs - 1) * 60)
+          local r, g, b, a = 0, 0, 0, 0
+          if BA then
+            local ba = BA[k]
+            if ba > 0 then r, g, b, a = BR[k] / ba, BG[k] / ba, BB[k] / ba, ba end
+          end
+          -- ------------------------------------------------ the deck
+          if Z then
+            local X = xn * Z
+            local u = (X * texPer) * ustr
+            local v = (Z + camZ) * texPer
+            local n0 = nb(L0, u, v, lod)
+            local n1 = texLod(L1, u * 2 + bu, v * 2 + bv, lod + 1)
+            local n = n0 * 0.78 + n1 * 0.22
+            local thr = 1 - cover * (cum and 0.85 or ((style == "storm" or style == "deck") and 1.18 or 1))
+            local soft = (cum and 0.06 or (cirrus and 0.25 or 0.16)) + 0.035 * lod
+            local d = (n - thr) / soft
+            local ha, hgl = 0, 0
+            if hm then
+              ha, hgl = hidAt(x, y)
+              local sn = texSample(T1, TN, TN, x * snS + bu, y * snS + bv)
+              if hid == "cross" then
+                -- the clouds part in the shape of a cross, and crowd its edges
+                local open_ = smoothstep(0.10, 0.80, hgl * 0.75 + ha * 0.25 + (sn - 0.5) * 0.25)
+                d = max(d, 0.35 + hgl * 1.6 * (0.6 + 0.8 * n1))
+                ha = open_
+              elseif ha > 0 or hgl > 0 then
+                local sh = smoothstep(0.20, 0.80, ha * 0.6 + hgl * 0.55 + (sn - 0.5) * 0.9)
+                d = max(d, sh * (1.0 + 1.2 * n0))
+                ha = sh
+              end
+            end
+            if d > 0 then
+              local den = min(1, d)
+              local thick = min(1, d * 0.5)
+              -- self-shadow toward the sun
+              local ns = nb(L0, u + lu, v + lv, lod + 0.5)
+              local occ = max(0, (ns - thr) / soft)
+              local nsS = nb(L0, u + lu * 0.25, v + lv * 0.25, lod)
+              local relief = clamp(0.5 + (n0 - nsS) * 9, 0, 1)
+              local lit = exp(-occ * 1.2 * darkK) * (1 - 0.45 * thick * darkK) * (0.55 + 0.75 * relief)
+              local edge = 1 - smoothstep(0, 2.5, d)
+              local sil = O.silver and (edge * (0.45 * ph + 1.2 * ph2)) or 0
+              local cr = cDark[1] + (cMid[1] - cDark[1]) * lit + cLit[1] * (lit * lit * 0.55 + sil)
+              local cg = cDark[2] + (cMid[2] - cDark[2]) * lit + cLit[2] * (lit * lit * 0.55 + sil)
+              local cb = cDark[3] + (cMid[3] - cDark[3]) * lit + cLit[3] * (lit * lit * 0.55 + sil)
+              if twin then
+                local c2 = dx * sd2[1] + dy * sd2[2] + dz * sd2[3]
+                local p2 = exp((c2 - 1) * 14) * edge * 0.6
+                cr = cr + s2c[1] * p2; cg = cg + s2c[2] * p2; cb = cb + s2c[3] * p2
+              end
+              if cirrus then
+                cr = cr * 0.5 + cLit[1] * 0.45 + 0.1; cg = cg * 0.5 + cLit[2] * 0.45 + 0.1; cb = cb * 0.5 + cLit[3] * 0.45 + 0.12
+              end
+              if hm and hid ~= "cross" and (ha > 0 or hgl > 0) then
+                local w_ = min(1, ha * 0.8 + hgl * 0.4) * (0.6 + 0.4 * relief)
+                cr = cr + cLit[1] * w_ * 0.45; cg = cg + cLit[2] * w_ * 0.45; cb = cb + cLit[3] * w_ * 0.42
+              end
+              -- aerial perspective: far deck takes the horizon colour
+              local kh = (y > 0 and y or 0) * W + x + 1
+              local hr, hg_, hb = hazeC[1], hazeC[2], hazeC[3]
+              cr = cr + (hr * 0.85 - cr) * fog; cg = cg + (hg_ * 0.85 - cg) * fog; cb = cb + (hb * 0.85 - cb) * fog
+              local da = den * (cirrus and 0.7 or 0.98) * (1 - 0.55 * fog)
+              da = da * (hasBanks and smoothstep(0.06, 0.32, yn) or smoothstep(0.004, 0.05, yn))
+              if hid == "cross" then da = da * (1 - ha * 0.94) end
+              -- over the bank: deck in front
+              r = cr * da + r * (1 - da); g = cg * da + g * (1 - da); b = cb * da + b * (1 - da)
+              a = da + a * (1 - da)
+              if a > 0 then
+                -- (r,g,b) are premultiplied-like blends of opaque colours; keep straight colour
+              end
+            end
+            if hid == "cross" and hgl > 0 then
+              -- the opening glows with light
+              local gl = (ha * 0.16 + hgl * 0.10) * (0.5 + 0.5 * ph)
+              if gl > 0.002 then
+                -- light streams through the opening (added over whatever is there)
+                local na = a + gl * (1 - a)
+                r = (r * a + cLit[1] * 1.3 * gl * (1 - a)) / na + cLit[1] * gl * a
+                g = (g * a + cLit[2] * 1.25 * gl * (1 - a)) / na + cLit[2] * gl * a
+                b = (b * a + cLit[3] * 1.1 * gl * (1 - a)) / na + cLit[3] * gl * a
+                a = na
+              end
+            end
+          end
+          if a > 0.002 then
+            a = a * sm
+            -- fade the very bottom row into the horizon
+            if y >= yTop then a = a * max(0, hz - y) end
+            if a > 0.002 then out[k] = packRGBA(r, g, b, min(1, a)) end
+          end
+        end
+      end
+    end
+    return out, nil
+  end
+  return R_
+end
+-- ===========================================================================
+--  3D HUB host (identical in every tool): dialog, scene settings, rendering
+--  loop with live progress, output to an own layer or a new sprite, the shared
+--  hidden "3D Depth" layer, and the headless test parameters.
+-- ===========================================================================
+local DEPTH_LAYER = "3D Depth"
+local FRAMECHOICES = { 64, 96, 128, 160, 192, 256 }
+local SIZES = { { "540 x 540", 540, 540 }, { "720 x 720", 720, 720 }, { "1080 x 1080", 1080, 1080 },
+                { "1280 x 720", 1280, 720 }, { "1920 x 1080", 1920, 1080 }, { "1080 x 1920", 1080, 1920 } }
+local CAMS = { { "still", "Still camera" }, { "glide", "Glide forward" }, { "glide2", "Glide forward x2" } }
+
+local function findDepthLayer(spr)
+  if not spr then return nil end
+  for _, l in ipairs(spr.layers) do
+    if l.name == DEPTH_LAYER and l.isImage then return l end
+  end
+  return nil
+end
+
+-- read one frame of the depth layer into a d8 table (255 = far) or nil
+local function readDepth(spr, layer, frameNo, W, H)
+  if not layer then return nil end
+  local cel = layer:cel(frameNo) or layer:cel(1)
+  if not cel then return nil end
+  local img = Image(W, H, ColorMode.RGB)
+  img:clear(0xFFFFFFFF)
+  img:drawImage(cel.image, cel.position)
+  local s = img.bytes
+  local D = {}
+  local n = W * H
+  local byte = string.byte
+  -- red = whole depth code, blue = its fraction in 1/256 steps (255 = sky)
+  local k = 1
+  for i = 1, n do
+    local r = byte(s, k)
+    if r >= 255 then D[i] = 255 else D[i] = r + byte(s, k + 2) / 256 end
+    k = k + 4
+  end
+  return D
+end
+
+local function depthImage(D, W, H)
+  local P = {}
+  for i = 1, W * H do
+    local d = D[i]
+    if d >= 255 then P[i] = 0xFFFFFFFF
+    else
+      local r = floor(d)
+      local fr = floor((d - r) * 256)
+      if fr > 255 then fr = 255 end
+      P[i] = r | (r << 8) | (fr << 16) | 0xFF000000
+    end
+  end
+  local img = Image(W, H, ColorMode.RGB)
+  img.bytes = packRows(P, W, H)
+  return img
+end
+
+local function optById(list, id)
+  for i, o in ipairs(list) do if o[1] == id or o[2] == id then return o, i end end
+  return nil
+end
+
+-- --------------------------------------------------------------------------
+--  configuration (defaults <- scene in the active sprite <- params / dialog)
+-- --------------------------------------------------------------------------
+local function defaultCfg(spr, params)
+  local sc = sceneParse(spr and spr.data or nil)
+  local cfg = {
+    target = "layer", sizeIdx = 1, mode = "still",
+    seed = 7, nf = sc.nf, ms = sc.ms, mood = sc.mood, hz = sc.hz, sunx = sc.sunx, sunel = sc.sunel,
+    cam = sc.cam, twin = sc.twin, hidden = "none", retro = false, opts = {}, sceneFound = sc.found,
+    debug = params and params.debug ~= nil,
+  }
+  if spr and #spr.frames > 1 then
+    cfg.nf = #spr.frames; cfg.mode = "anim"
+  end
+  local RESERVED = { size = 1, w = 1, h = 1, target = 1, mode = 1, frames = 1, seed = 1, nframes = 1, ms = 1, mood = 1, hz = 1,
+    sunx = 1, sunel = 1, cam = 1, hidden = 1, retro = 1, outdir = 1, dump = 1, save = 1, debug = 1, convert = 1, layers = 1,
+    nowrap = 1, autoexit = 1, keepopen = 1, usecomp = 1, verbose = 1, roll = 1, ok = 1, cancel = 1, twin = 1, bar = 1, dice = 1, msg = 1, nf = 1, stop = 1 }
+  for _, o in ipairs(TOOL.options) do
+    assert(not RESERVED[o.id], "option id clashes with a host id: " .. o.id)
+    cfg.opts[o.id] = o.default
+  end
+  params = params or {}
+  if params.target then cfg.target = (params.target == "new") and "new" or "layer" end
+  if params.mode then cfg.mode = (params.mode == "anim" or params.mode == "animate") and "anim" or "still" end
+  if params.frames and not params.mode then cfg.mode = "anim" end
+  cfg.seed = tonumber(params.seed) or cfg.seed
+  cfg.nf = tonumber(params.nframes) or cfg.nf
+  cfg.ms = tonumber(params.ms) or cfg.ms
+  if params.mood then cfg.mood = moodByName(params.mood).id end
+  cfg.hz = tonumber(params.hz) or cfg.hz
+  cfg.sunx = tonumber(params.sunx) or cfg.sunx
+  cfg.sunel = tonumber(params.sunel) or cfg.sunel
+  if params.cam then cfg.cam = params.cam end
+  if params.hidden then cfg.hidden = params.hidden end
+  if params.retro then cfg.retro = params.retro ~= "0" end
+  if params.size then
+    local s = tonumber(params.size) or 540
+    cfg.sizeW, cfg.sizeH = s, s
+  end
+  if params.w then cfg.sizeW = tonumber(params.w); cfg.sizeH = tonumber(params.h or params.w) end
+  for _, o in ipairs(TOOL.options) do
+    local v = params[o.id]
+    if v ~= nil then
+      if o.type == "combo" then
+        local e = optById(o.options, v)
+        if e then cfg.opts[o.id] = e[1] end
+      elseif o.type == "check" then cfg.opts[o.id] = (v ~= "0" and v ~= "false")
+      else cfg.opts[o.id] = tonumber(v) or o.default end
+    end
+  end
+  return cfg
+end
+
+local function sanitize(cfg)
+  cfg.seed = floor(cfg.seed or 7)
+  cfg.nf = clamp(floor((cfg.nf or 128) + 0.5), 8, 512)
+  cfg.ms = clamp(floor((cfg.ms or 50) + 0.5), 10, 1000)
+  cfg.hz = clamp(cfg.hz or 58, 10, 90)
+  cfg.sunx = clamp(cfg.sunx or 66, -20, 120)
+  cfg.sunel = clamp(cfg.sunel or 9, -6, 60)
+  if not optById(CAMS, cfg.cam) then cfg.cam = "still" end
+  if TOOL.hidden then
+    if not optById(TOOL.hidden, cfg.hidden) then cfg.hidden = "none" end
+  else cfg.hidden = "none" end
+  for _, o in ipairs(TOOL.options) do
+    local v = cfg.opts[o.id]
+    if o.type == "combo" then
+      if not optById(o.options, v) then cfg.opts[o.id] = o.default end
+    elseif o.type == "slider" then
+      cfg.opts[o.id] = clamp(tonumber(v) or o.default, o.min, o.max)
+    elseif o.type == "check" then cfg.opts[o.id] = v and true or false end
+  end
+end
+
+-- --------------------------------------------------------------------------
+--  render job
+-- --------------------------------------------------------------------------
+local function newJob(cfg, params, spr)
+  local quiet = app.isUIAvailable and not params.verbose
+  local logf = function(msg) if not quiet then print(msg) end end
+  local W, H
+  local useSprite = (cfg.target == "layer") and spr ~= nil
+  if spr then W, H = spr.width, spr.height
+  else W, H = cfg.sizeW or 540, cfg.sizeH or 540 end
+  if cfg.target == "new" and cfg.sizeW and not spr then W, H = cfg.sizeW, cfg.sizeH end
+  local anim = (cfg.mode == "anim")
+  local NF = anim and cfg.nf or 1
+  local sc = { mood = cfg.mood, hz = cfg.hz, sunx = cfg.sunx, sunel = cfg.sunel, cam = cfg.cam,
+               nf = cfg.nf, ms = cfg.ms, twin = cfg.twin or 0 }
+  if TOOL.setsTwin then sc.twin = TOOL.setsTwin(cfg) and 1 or sc.twin end
+  local S = makeScene(W, H, sc, cfg.nf, cfg.seed)
+  S.anim = anim
+  S.camMode = anim and cfg.cam or "still"
+  S.glide = (S.camMode == "glide") and 1 or ((S.camMode == "glide2") and 2 or 0)
+  S.hidden = cfg.hidden
+  S.nowrap = params.nowrap ~= nil
+  local srcFrames = spr and #spr.frames or 0
+  local depthLayer = findDepthLayer(spr)
+  local bd = nil
+  local compCache = {}
+  local function srcFrameNo(f) return (f % max(1, srcFrames)) + 1 end
+  local ctx = { S = S, O = cfg.opts, cfg = cfg, W = W, H = H, anim = anim, nf = cfg.nf, log = logf,
+                hasSprite = spr ~= nil, hasDepth = depthLayer ~= nil }
+  -- composite of the sprite (visible layers) under the new layer, for frame f
+  function ctx.getCompImage(f)
+    if spr then
+      local fr = srcFrameNo(f)
+      local img = Image(W, H, ColorMode.RGB)
+      img:drawSprite(spr, fr)
+      return img, fr
+    end
+    if not bd then
+      bd = Image(W, H, ColorMode.RGB)
+      bd.bytes = packRows(backdrop(S), W, H)
+    end
+    return bd, 1
+  end
+  function ctx.getComp(f)
+    local img, fr = ctx.getCompImage(f)
+    if compCache.fr == fr and compCache.P then return compCache.P end
+    local P = unpackBytes(img.bytes, W, H)
+    -- the composite may contain transparent pixels: fill them from the backdrop
+    local hole = false
+    for i = 1, W * H do if (P[i] >> 24) < 255 then hole = true; break end end
+    if hole then
+      local B = backdrop(S)
+      for i = 1, W * H do
+        local v = P[i]
+        local a = v >> 24
+        if a < 255 then
+          local b = B[i]
+          if a == 0 then P[i] = b
+          else
+            local t = a / 255
+            local r = (v & 255) * t + (b & 255) * (1 - t)
+            local g = ((v >> 8) & 255) * t + ((b >> 8) & 255) * (1 - t)
+            local bb = ((v >> 16) & 255) * t + ((b >> 16) & 255) * (1 - t)
+            P[i] = floor(r + 0.5) | (floor(g + 0.5) << 8) | (floor(bb + 0.5) << 16) | 0xFF000000
+          end
+        end
+      end
+    end
+    compCache.fr = fr; compCache.P = P
+    return P
+  end
+  local depthCache = {}
+  function ctx.getDepth(f)
+    if not depthLayer then return nil end
+    local fr = srcFrameNo(f)
+    if not depthLayer:cel(fr) then fr = 1 end
+    if depthCache.fr == fr then return depthCache.D end
+    local D = readDepth(spr, depthLayer, fr, W, H)
+    depthCache.fr = fr; depthCache.D = D
+    return D
+  end
+  ctx.depthPerFrame = false
+  if depthLayer and srcFrames > 1 then
+    for fr = 2, srcFrames do if depthLayer:cel(fr) then ctx.depthPerFrame = true; break end end
+  end
+
+  logf(string.format("%s: %dx%d, %s, seed %d, mood %s%s", TOOL.title, W, H,
+    anim and (NF .. " frames") or "still", cfg.seed, S.mood.name, anim and (", camera " .. S.camMode) or ""))
+  local t0 = os.clock()
+  local R = TOOL.build(ctx)
+  logf(string.format("%s: set-up %.2fs", TOOL.title, os.clock() - t0))
+  local blendMode = (TOOL.blend == "screen") and BlendMode.SCREEN or BlendMode.NORMAL
+  local layers, results, depths = {}, {}, {}
+  local dumpFile = params.dump and io.open(params.dump, "wb") or nil
+  local job = { NF = NF, W = W, H = H, t0 = t0, w0 = os.time(), logf = logf, ctx = ctx }
+
+  -- render frame f (0-based): returns layer image and the flattened result image
+  function job.renderFrame(f)
+    local fw = f
+    if not S.nowrap then fw = f % cfg.nf end
+    local L, DZ = R.frame(fw, fw / cfg.nf)
+    if cfg.retro then
+      local o = {}
+      for k, v in pairs(RETRO_PRESET) do o[k] = v end
+      o.seed = cfg.seed
+      L = retroApply(L, W, H, f % cfg.nf, o)
+    end
+    local limg = Image(W, H, ColorMode.RGB)
+    limg.bytes = packRows(L, W, H)
+    local cimg = ctx.getCompImage(f)
+    local res
+    if TOOL.placeBottom and spr then
+      -- the backdrop goes under the existing layers (just above a Background layer, see finish):
+      -- flatten every other visible layer, bottom-up, over it
+      res = Image(limg)
+      local fr = srcFrameNo(f)
+      local function over(ls, gop)
+        for _, l in ipairs(ls) do
+          if l.isVisible and not l.isBackground then
+            local op = floor((l.opacity or 255) * gop / 255 + 0.5)
+            if l.isGroup then over(l.layers, op)
+            elseif l.isImage then
+              local c = l:cel(fr)
+              if c then res:drawImage(c.image, c.position, floor(op * (c.opacity or 255) / 255 + 0.5), l.blendMode) end
+            end
+          end
+        end
+      end
+      over(spr.layers, 255)
+    else
+      res = Image(cimg)
+      res:drawImage(limg, Point(0, 0), 255, blendMode)
+    end
+    -- depth merge
+    local Dm = nil
+    if DZ then
+      local D0 = ctx.getDepth(f)
+      Dm = {}
+      for i = 1, W * H do
+        local z = DZ[i]
+        local d = D0 and D0[i] or 255
+        if z then
+          local e = encDepth(z)
+          if e < d then d = e end
+        end
+        Dm[i] = d
+      end
+    end
+    return limg, res, Dm
+  end
+
+  -- keep only what finish() needs (memory: 1080x1080 x 128 frames)
+  local staticDepth = R.depthStatic and not ctx.depthPerFrame
+  function job.step(i)
+    local limg, res, Dm = job.renderFrame(i)
+    if useSprite then layers[i + 1] = limg else results[i + 1] = res end
+    if Dm and (not staticDepth or i == 0) then depths[i + 1] = depthImage(Dm, W, H) end
+    if dumpFile then dumpFile:write(res.bytes) end
+  end
+
+  function job.finish()
+    if dumpFile then dumpFile:close() end
+    local sp = spr
+    local hasDepthOut = depths[1] ~= nil
+    local newSprite = not useSprite
+    if newSprite then
+      sp = Sprite(W, H, ColorMode.RGB)          -- created outside any transaction
+    end
+    local name = TOOL.layerName
+    app.transaction("3D Hub: " .. TOOL.title, function()
+      local total = newSprite and NF or max(#sp.frames, NF)
+      if not newSprite and #sp.frames < total then
+        -- extend the sprite: new frames repeat the existing frames cyclically
+        local n0 = #sp.frames
+        local srcLayers = {}
+        local function collect(ls)
+          for _, l in ipairs(ls) do
+            if l.isGroup then collect(l.layers) elseif l.isImage then srcLayers[#srcLayers + 1] = l end
+          end
+        end
+        collect(sp.layers)
+        for k = n0 + 1, total do
+          sp:newEmptyFrame(k)
+          local from = ((k - 1) % n0) + 1
+          sp.frames[k].duration = sp.frames[from].duration
+          for _, l in ipairs(srcLayers) do
+            local c = l:cel(from)
+            if c then sp:newCel(l, k, c.image, c.position) end
+          end
+        end
+      end
+      while #sp.frames < total do sp:newEmptyFrame(#sp.frames + 1) end
+      local layer
+      if newSprite then
+        layer = sp.layers[1]
+        layer.name = TOOL.title .. " (3D Hub)"
+      else
+        layer = sp:newLayer()
+        layer.name = name
+        layer.blendMode = blendMode
+        -- an opaque backdrop (Sky Lab) added after other layers goes to the bottom, so it never covers the scene
+        if TOOL.placeBottom then layer.stackIndex = (sp.backgroundLayer and 2 or 1) end
+      end
+      for k = 1, total do
+        local src = newSprite and results or layers
+        local img = src[((k - 1) % NF) + 1]
+        if newSprite then
+          sp:newCel(layer, k, img, Point(0, 0))
+        else
+          local rc = img:shrinkBounds()
+          if rc and not rc.isEmpty then
+            if rc.x == 0 and rc.y == 0 and rc.width == W and rc.height == H then
+              sp:newCel(layer, k, img, Point(0, 0))
+            else
+              sp:newCel(layer, k, Image(img, rc), Point(rc.x, rc.y))
+            end
+          end
+        end
+        if anim and (newSprite or srcFrames <= 1 or k > srcFrames) then sp.frames[k].duration = cfg.ms / 1000 end
+      end
+      -- depth layer (hidden): merged scene depth for later tools
+      if hasDepthOut or (newSprite and ctx.hasDepth) then
+        local dl = findDepthLayer(sp)
+        if not dl then
+          dl = sp:newLayer()
+          dl.name = DEPTH_LAYER
+          dl.isVisible = false
+        end
+        local static = staticDepth
+        for k = 1, (static and 1 or total) do
+          local img = depths[((k - 1) % NF) + 1]
+          if not img then
+            local D0 = ctx.getDepth(k - 1)
+            if D0 then img = depthImage(D0, W, H) end
+          end
+          if img then
+            local c = dl:cel(k)
+            if c then c.image = img; c.position = Point(0, 0) else sp:newCel(dl, k, img, Point(0, 0)) end
+          end
+        end
+        if static then
+          for k = 2, #sp.frames do if dl:cel(k) then sp:deleteCel(dl, k) end end
+        end
+      end
+      sp.data = sceneFormat(S.sc, sp.data)
+    end)
+    if newSprite then sp.filename = TOOL.layerName:gsub(" ", "_") .. "_3D" end
+    app.sprite = sp
+    pcall(function() app.frame = sp.frames[1] end)
+    logf(string.format("%s: done, %d frame(s) in %.1fs.", TOOL.title, NF, os.clock() - t0))
+    if params.save then sp:saveAs(params.save) end
+    return sp
+  end
+  return job
+end
+
+-- --------------------------------------------------------------------------
+--  entry points
+-- --------------------------------------------------------------------------
+local params = app.params or {}
+if TOOL_NO_MAIN then return end          -- (hub thumbnail generator loads tools as libraries)
+
+local function parseFrames(s)
+  local t = {}
+  for n in string.gmatch(s, "[^,]+") do t[#t + 1] = tonumber(n) end
+  return t
+end
+
+local function runHeadless()
+  local spr = app.sprite
+  if spr and spr.colorMode ~= ColorMode.RGB then
+    if params.convert then
+      app.command.ChangePixelFormat { format = "rgb" }
+      print(TOOL.title .. ": converted the active sprite to RGB.")
+    else
+      print(TOOL.title .. ": the active sprite is not RGB; rendering to a new sprite instead (convert=1 converts it).")
+      spr = nil
+    end
+  end
+  local cfg = defaultCfg(spr, params)
+  if not spr then cfg.target = "new" end
+  sanitize(cfg)
+  if params.frames then
+    -- test mode: only these frames, to PNG files (frame_ = flattened result, layer_ = the layer)
+    local job = newJob(cfg, params, (cfg.target == "layer" or params.usecomp) and spr or spr)
+    for _, f in ipairs(parseFrames(params.frames)) do
+      local t1 = os.clock()
+      local limg, res = job.renderFrame(f)
+      res:saveAs(string.format("%s/frame_%03d.png", params.outdir or ".", f))
+      if params.layers then limg:saveAs(string.format("%s/layer_%03d.png", params.outdir or ".", f)) end
+      print(string.format("frame %d rendered in %.2fs", f, os.clock() - t1))
+    end
+    return
+  end
+  local job = newJob(cfg, params, spr)
+  for i = 0, job.NF - 1 do
+    job.step(i)
+    if i % 16 == 0 or i == job.NF - 1 then
+      job.logf(string.format("Frame %d / %d   (%.0fs elapsed)", i + 1, job.NF, os.clock() - job.t0))
+    end
+  end
+  job.finish()
+end
+
+local function runDialog()
+  local spr = app.sprite
+  if spr and spr.colorMode ~= ColorMode.RGB then
+    local r = app.alert { title = TOOL.title,
+      text = { "The active sprite is in " .. ((spr.colorMode == ColorMode.INDEXED) and "Indexed" or
+        ((spr.colorMode == ColorMode.GRAY) and "Grayscale" or "Tilemap")) .. " colour mode.",
+        "3D Hub tools render true colour (RGB)." },
+      buttons = { "Convert it to RGB", "Use a new sprite", "Cancel" } }
+    if r == 1 then
+      app.command.ChangePixelFormat { format = "rgb" }
+      spr = app.sprite
+    elseif r == 2 then spr = nil
+    else return end
+  end
+  local cfg = defaultCfg(spr, params)
+  sanitize(cfg)
+  local hasSprite = spr ~= nil
+  local tgtLayer = hasSprite and ("Own layer in this sprite (" .. spr.width .. "x" .. spr.height .. ")") or nil
+  local tgtNew = "New sprite"
+  local sizeOpts = {}
+  for _, s in ipairs(SIZES) do sizeOpts[#sizeOpts + 1] = s[1] end
+  local frameOpts = {}
+  for _, v in ipairs(FRAMECHOICES) do frameOpts[#frameOpts + 1] = tostring(v) end
+  if not optById({ { tostring(cfg.nf) } }, tostring(cfg.nf)) then end
+  local nfFound = false
+  for _, v in ipairs(FRAMECHOICES) do if v == cfg.nf then nfFound = true end end
+  if not nfFound then table.insert(frameOpts, 1, tostring(cfg.nf)) end
+  local camOpts = {}
+  for _, c in ipairs(CAMS) do camOpts[#camOpts + 1] = c[2] end
+
+  local dlg = Dialog { title = TOOL.title .. "  -  3D Hub" }
+  for _, line in ipairs(TOOL.blurb) do dlg:label { text = line }; dlg:newrow() end
+  dlg:combobox { id = "mode", label = "Still / Animate", option = (cfg.mode == "anim") and "Animate (seamless loop)" or "Still image",
+                 options = { "Still image", "Animate (seamless loop)" },
+                 onchange = function()
+                   local a = dlg.data.mode ~= "Still image"
+                   dlg:modify { id = "nf", enabled = a }; dlg:modify { id = "ms", enabled = a }
+                   if TOOL.usesCam then dlg:modify { id = "cam", enabled = a } end
+                 end }
+  dlg:number { id = "seed", label = "Seed", text = tostring(cfg.seed), decimals = 0 }
+  dlg:button { id = "dice", text = "Roll dice", onclick = function()
+    math.randomseed(os.time() + floor(os.clock() * 1000))
+    dlg:modify { id = "seed", text = tostring(math.random(1, 99999)) }
+  end }
+  -- two tabs keep the dialog short enough for a 1080p screen at 200% scaling
+  dlg:tab { id = "t_tool", text = TOOL.title }
+  for _, o in ipairs(TOOL.options) do
+    local lab = o.label
+    if o.type == "combo" then
+      local labels = {}
+      for _, e in ipairs(o.options) do labels[#labels + 1] = e[2] end
+      dlg:combobox { id = "o_" .. o.id, label = lab, option = optById(o.options, cfg.opts[o.id])[2], options = labels }
+    elseif o.type == "slider" then
+      dlg:slider { id = "o_" .. o.id, label = lab, min = o.min, max = o.max, value = floor(cfg.opts[o.id] + 0.5) }
+    elseif o.type == "check" then
+      dlg:check { id = "o_" .. o.id, label = lab, text = o.text or "", selected = cfg.opts[o.id] }
+    end
+    if o.newrow ~= false then dlg:newrow() end
+  end
+  if TOOL.hidden then
+    local labels = {}
+    for _, e in ipairs(TOOL.hidden) do labels[#labels + 1] = e[2] end
+    dlg:combobox { id = "hidden", label = "Hidden imagery", option = optById(TOOL.hidden, cfg.hidden)[2], options = labels }
+  end
+  dlg:check { id = "retro", label = "Finish", text = "1997 retro look (banding, dither, grain)", selected = cfg.retro }
+  dlg:tab { id = "t_scene", text = "Scene & output" }
+  dlg:separator { text = "Output" }
+  dlg:combobox { id = "target", label = "Render into", option = hasSprite and tgtLayer or tgtNew,
+                 options = hasSprite and { tgtLayer, tgtNew } or { tgtNew },
+                 onchange = function() dlg:modify { id = "size", enabled = (dlg.data.target == tgtNew) } end }
+  dlg:combobox { id = "size", label = "New sprite size", option = SIZES[1][1], options = sizeOpts,
+                 enabled = not hasSprite }
+  dlg:combobox { id = "nf", label = "Frames / ms", option = tostring(cfg.nf), options = frameOpts, enabled = cfg.mode == "anim" }
+  dlg:slider { id = "ms", min = 20, max = 120, value = cfg.ms, enabled = cfg.mode == "anim" }
+  dlg:separator { text = cfg.sceneFound and "Scene (read from this sprite)" or "Scene (shared by all 3D Hub tools)" }
+  dlg:combobox { id = "mood", label = "Mood", option = moodByName(cfg.mood).name, options = MOOD_NAMES }
+  dlg:slider { id = "hz", label = "Horizon height %", min = 15, max = 85, value = floor(cfg.hz + 0.5) }
+  dlg:slider { id = "sunx", label = "Sun across % / height", min = 0, max = 100, value = floor(clamp(cfg.sunx, 0, 100) + 0.5) }
+  dlg:slider { id = "sunel", min = -4, max = 45, value = floor(cfg.sunel + 0.5) }
+  if TOOL.usesCam then
+    dlg:combobox { id = "cam", label = "Camera (animate)", option = optById(CAMS, cfg.cam)[2], options = camOpts,
+                   enabled = cfg.mode == "anim" }
+  end
+  dlg:endtabs { id = "tabs", selected = "t_tool" }
+  dlg:label { text = TOOL.timeHint }
+  dlg:button { id = "ok", text = "Render", focus = true }
+  dlg:button { id = "cancel", text = "Cancel" }
+  dlg:show()
+  local d = dlg.data
+  if not d.ok then return end
+  cfg.target = (hasSprite and d.target == tgtLayer) and "layer" or "new"
+  for _, s in ipairs(SIZES) do if s[1] == d.size then cfg.sizeW, cfg.sizeH = s[2], s[3] end end
+  cfg.mode = (d.mode == "Still image") and "still" or "anim"
+  cfg.nf = tonumber(d.nf) or 128
+  cfg.ms = d.ms
+  cfg.mood = moodByName(d.mood).id
+  cfg.hz, cfg.sunx, cfg.sunel = d.hz, d.sunx, d.sunel
+  if TOOL.usesCam then for _, c in ipairs(CAMS) do if c[2] == d.cam then cfg.cam = c[1] end end end
+  cfg.seed = floor(tonumber(d.seed) or 7)
+  for _, o in ipairs(TOOL.options) do
+    local v = d["o_" .. o.id]
+    if o.type == "combo" then cfg.opts[o.id] = optById(o.options, v)[1]
+    elseif o.type == "slider" then cfg.opts[o.id] = v
+    else cfg.opts[o.id] = v and true or false end
+  end
+  if TOOL.hidden then cfg.hidden = optById(TOOL.hidden, d.hidden)[1] end
+  cfg.retro = d.retro
+  sanitize(cfg)
+  local target = cfg.target
+  local spr2 = (target == "layer") and spr or spr     -- new sprite still reads the active sprite as its base
+  if target == "new" and spr then
+    -- a new sprite keeps the size of the scene it is built from
+    cfg.sizeW, cfg.sizeH = spr.width, spr.height
+  end
+
+  local prog = Dialog { title = TOOL.title .. " - rendering" }
+  prog:label { id = "msg", text = "Setting up the scene..." }
+  prog:newrow()
+  prog:slider { id = "bar", min = 0, max = (cfg.mode == "anim") and cfg.nf or 1, value = 0, enabled = false }
+  prog:newrow()
+  local stop = false
+  prog:button { id = "stop", text = "Cancel", onclick = function() stop = true end }
+  prog:show { wait = false }
+  app.refresh()
+
+  local job, i = nil, 0
+  local timer
+  timer = Timer {
+    interval = 0.02,
+    ontick = function()
+      if stop then timer:stop(); prog:close(); return end
+      if not job then
+        local ok, err = xpcall(function() job = newJob(cfg, params, spr2) end,
+          function(e) return tostring(e) .. "\n" .. debug.traceback("", 2) end)
+        if not ok then
+          timer:stop(); prog:close()
+          app.alert { title = TOOL.title, text = { "Could not set up the render:", tostring(err):sub(1, 300) } }
+          return
+        end
+        prog:modify { id = "msg", text = "Frame 1 / " .. job.NF }
+        return
+      end
+      if i < job.NF then
+        local ok, err = xpcall(function() job.step(i) end,
+          function(e) return tostring(e) .. "\n" .. debug.traceback("", 2) end)
+        if not ok then
+          timer:stop(); prog:close()
+          app.alert { title = TOOL.title, text = { "Render error:", tostring(err):sub(1, 300) } }
+          return
+        end
+        i = i + 1
+        prog:modify { id = "msg", text = string.format("Frame %d / %d   (%.0f s)", i, job.NF, os.clock() - job.t0) }
+        prog:modify { id = "bar", value = i }
+      else
+        timer:stop()
+        local tRender, wRender = os.clock() - job.t0, os.time() - job.w0
+        prog:modify { id = "msg", text = "Placing the frames..." }
+        local ok, err = xpcall(job.finish, function(e) return tostring(e) .. "\n" .. debug.traceback("", 2) end)
+        local wPlaced = os.time() - job.w0
+        prog:close()
+        if not ok then
+          app.alert { title = TOOL.title, text = { "Could not place the frames:", tostring(err):sub(1, 300) } }
+          return
+        end
+        app.refresh()
+        if params.autoexit then
+          local fh = io.open(params.autoexit, "w")
+          if fh then fh:write(string.format("done %d frames, %d layers; render %.1f s cpu / %d s wall (Render -> placed: %d s wall)\n",
+            #app.sprite.frames, #app.sprite.layers, tRender, wRender, wPlaced)); fh:close() end
+          if not params.keepopen then app.exit() end
+        end
+      end
+    end
+  }
+  timer:start()
+end
+
+if not app.isUIAvailable then
+  runHeadless()
+else
+  runDialog()
+end
